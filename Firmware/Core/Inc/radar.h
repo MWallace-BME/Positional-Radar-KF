@@ -36,12 +36,17 @@
 #define RADAR_PHASE_CAL_RAD    0.0f
 
 /* Search window in range bins (bin 1 ~ 0.75 m, bin 12 ~ 9 m). */
-#define RADAR_MIN_BIN          1
+#define RADAR_MIN_BIN          2
 #define RADAR_MAX_BIN          12
 
 /* Doppler bins around zero speed that are ignored (static clutter residue).
  * 1 = ignore only exactly-zero speed. */
-#define RADAR_MIN_DOPPLER      1
+#define RADAR_MIN_DOPPLER      3
+
+/* Interference notch: a fixed electrical tone (~420 Hz, mains harmonic) shows up
+ * as a fake target at Doppler bin 27 (always 2623 mm/s). Bins NOTCH-1..NOTCH+1
+ * (both signs) are ignored. 0 = notch off. */
+#define RADAR_NOTCH_DBIN       27
 
 /* Detection threshold above the average noise floor, in dB. */
 #define RADAR_THRESH_DB        12.0f

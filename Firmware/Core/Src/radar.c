@@ -15,10 +15,19 @@
  *      trk,xs_mm,ys_mm,dphi_mrad,overruns                         track mode
  *   $S,frame,v0,...,v31     range spectrum of Rx1 in dB x10       spectrum mode
  *   $R,i1,q1,i2,q2,...      one raw chirp (64 x 4 ADC counts)     raw mode (1/s)
+ *   $M,frame,rows,cols,nf_dbx10,thr_dbx10,<hex>                   dashboard mode
+ *      range-Doppler power map, one byte per cell = dB (0..255), row = range
+ *      bin 0..rows-1, column = Doppler FFT index 0..63 (unshifted).
+ *   $F lines end with an extra field: tx_drops (bytes the UART queue had to drop).
  *   All numbers are integers (no float printf needed).
  *
  * Serial commands (single characters typed into the terminal / sent by the viewer)
  *   t = track mode (default)   s = spectrum mode   r = raw mode   ? = settings
+ *   d = dashboard mode (for radar_viewer.py): $F every frame, $S every 2nd frame,
+ *       $M every 8th frame, $R every 2 s.
+ *
+ * v1.1: UART output is non-blocking (interrupt-driven queue), so long debug
+ * lines no longer stall the processing loop.
  */
 #include "radar.h"
 #include <math.h>
@@ -35,7 +44,7 @@ extern UART_HandleTypeDef huart2;
 extern IWDG_HandleTypeDef hiwdg;
 #endif
 
-#define FW_VERSION "1.0"
+#define FW_VERSION "1.1"
 #define PI_F 3.14159265f
 
 #define NS RADAR_NS
@@ -67,6 +76,7 @@ static uint8_t  rx_byte;
 
 /* track smoothing */
 static uint8_t trk_valid = 0;
+static float last_nf_db = 0, last_thr_db = 0;   /* for the dashboard map */
 static uint16_t trk_miss = 0;
 static float xs = 0, ys = 0;
 
@@ -182,6 +192,12 @@ static int cell_ok(int r, int d)
     int ds = dsigned(d);
     if (r < RADAR_MIN_BIN || r > RADAR_MAX_BIN || r >= NR) return 0;
     if (RADAR_USE_MTI && (ds > -RADAR_MIN_DOPPLER && ds < RADAR_MIN_DOPPLER)) return 0;
+#if RADAR_NOTCH_DBIN
+    {
+        int da = ds < 0 ? -ds : ds;
+        if (da >= RADAR_NOTCH_DBIN - 1 && da <= RADAR_NOTCH_DBIN + 1) return 0;
+    }
+#endif
     return 1;
 }
 
@@ -230,6 +246,8 @@ void radar_process_frame(uint8_t p, radar_det_t *out)
     if (ncell == 0 || br < 0) return;
     float nf = (float)(noise / ncell) + 1e-12f;
     float thr = nf * powf(10.0f, RADAR_THRESH_DB / 10.0f);
+    last_nf_db = 10.0f * log10f(nf);
+    last_thr_db = last_nf_db + RADAR_THRESH_DB;
 
     /* count separate peaks above threshold (local maxima, 3x3) */
     for (int r = RADAR_MIN_BIN; r <= RADAR_MAX_BIN && r < NR; r++) {
@@ -277,25 +295,170 @@ void radar_process_frame(uint8_t p, radar_det_t *out)
 }
 
 /* ================================================================ */
-/*                         STM32 integration                        */
+/*                     Telemetry (shared with host sim)             */
 /* ================================================================ */
-#ifndef RADAR_HOST_TEST
+#ifdef RADAR_HOST_TEST
+static uint32_t host_tick = 0;
+static FILE *host_out = NULL;
+#define RADAR_TICK() (host_tick)
+static uint32_t tx_drops = 0;
+static void uart_send(const char *s, int n) { if (host_out) fwrite(s, 1, (size_t)n, host_out); }
+#else
+#define RADAR_TICK() HAL_GetTick()
+
+/* Interrupt-driven transmit queue. uart_send() copies into the ring and returns
+ * immediately; the USART2 interrupt drains it. If the ring is full the message
+ * is dropped (counted in tx_drops) instead of stalling the radar. */
+#define TXQ_SIZE 6144
+static uint8_t  txq[TXQ_SIZE];
+static volatile uint16_t txq_head = 0, txq_tail = 0, tx_len = 0;
+static volatile uint8_t  tx_busy = 0;
+static volatile uint32_t tx_drops = 0;
+
+static void tx_start_locked(void)        /* call with interrupts disabled or from the UART ISR */
+{
+    if (tx_busy || txq_head == txq_tail) return;
+    uint16_t t = txq_tail;
+    uint16_t len = (txq_head > t) ? (uint16_t)(txq_head - t) : (uint16_t)(TXQ_SIZE - t);
+    if (len > 1024) len = 1024;
+    tx_len = len;
+    tx_busy = 1;
+    if (HAL_UART_Transmit_IT(&huart2, &txq[t], len) != HAL_OK) tx_busy = 0;   /* retried by the main loop */
+}
+
+static void uart_kick(void)
+{
+    __disable_irq();
+    tx_start_locked();
+    __enable_irq();
+}
 
 static void uart_send(const char *s, int n)
 {
-    HAL_UART_Transmit(&huart2, (uint8_t *)s, (uint16_t)n, 200);
+    if (n <= 0) return;
+    uint16_t head = txq_head, tail = txq_tail;
+    uint16_t used = (uint16_t)((head + TXQ_SIZE - tail) % TXQ_SIZE);
+    if (n > TXQ_SIZE - 1 - used) { tx_drops += (uint32_t)n; return; }
+    for (int i = 0; i < n; i++) { txq[head] = (uint8_t)s[i]; head = (uint16_t)((head + 1) % TXQ_SIZE); }
+    txq_head = head;
+    uart_kick();
 }
+
+void HAL_UART_TxCpltCallback(UART_HandleTypeDef *h)
+{
+    if (h->Instance != USART2) return;
+    txq_tail = (uint16_t)((txq_tail + tx_len) % TXQ_SIZE);
+    tx_busy = 0;
+    tx_start_locked();
+}
+#endif
 
 static void send_help(void)
 {
-    char buf[256];
+    char buf[320];
     int n = snprintf(buf, sizeof(buf),
-        "$H,fw=%s,range_res_mm=%ld,beat_neg=%d,mti=%d,thresh_db=%ld,bins=%d-%d,"
-        "phase_cal_mrad=%ld,modes=t/s/r\r\n",
+        "$H,fw=%s,range_res_mm=%ld,beat_neg=%d,mti=%d,thresh_db=%ld,min_bin=%d,max_bin=%d,"
+        "min_dop=%d,notch=%d,phase_cal_mrad=%ld,angle_sign=%d,nc=%d,tc_us=%ld,lambda_um=%ld,"
+        "modes=t/s/r/d\r\n",
         FW_VERSION, (long)(RADAR_RANGE_RES_M * 1000.0f), RADAR_BEAT_NEGATIVE, RADAR_USE_MTI,
-        (long)RADAR_THRESH_DB, RADAR_MIN_BIN, RADAR_MAX_BIN, (long)(RADAR_PHASE_CAL_RAD * 1000.0f));
+        (long)RADAR_THRESH_DB, RADAR_MIN_BIN, RADAR_MAX_BIN, RADAR_MIN_DOPPLER, RADAR_NOTCH_DBIN,
+        (long)(RADAR_PHASE_CAL_RAD * 1000.0f), (RADAR_ANGLE_SIGN < 0 ? -1 : 1), NC,
+        (long)(RADAR_TC_S * 1e6f), (long)(RADAR_LAMBDA_M * 1e6f));
     uart_send(buf, n);
 }
+
+static void send_track(const radar_det_t *det)
+{
+    char buf[220];
+    int n = snprintf(buf, sizeof(buf),
+        "$F,%lu,%lu,%u,%ld,%ld,%ld,%ld,%ld,%ld,%u,%ld,%ld,%ld,%lu,%lu\r\n",
+        (unsigned long)RADAR_TICK(), (unsigned long)frame_count, (unsigned)det->ndet,
+        (long)(det->range_m * 1000.0f), (long)(det->az_rad * 18000.0f / PI_F),
+        (long)(det->vel_mps * 1000.0f), (long)(det->snr_db * 10.0f),
+        (long)(det->x_m * 1000.0f), (long)(det->y_m * 1000.0f),
+        (unsigned)trk_valid, (long)(xs * 1000.0f), (long)(ys * 1000.0f),
+        (long)(det->dphi_rad * 1000.0f), (unsigned long)overruns, (unsigned long)tx_drops);
+    uart_send(buf, n);
+}
+
+/* Rx1 range spectrum (dB x10), averaged over the frame's chirps, before clutter removal. */
+static void send_spectrum(uint8_t p)
+{
+    char buf[400];
+    int n = snprintf(buf, sizeof(buf), "$S,%lu", (unsigned long)frame_count);
+    for (int r = 0; r < NR && n < (int)sizeof(buf) - 12; r++) {
+        float acc = 0;
+        for (int c = 0; c < NC; c++) {
+            float a = cube[p][0][c][r][0], b = cube[p][0][c][r][1];
+            acc += sqrtf(a*a + b*b);
+        }
+        n += snprintf(buf + n, sizeof(buf) - n, ",%ld", (long)(200.0f * log10f(acc / NC + 1e-3f)));
+    }
+    n += snprintf(buf + n, sizeof(buf) - n, "\r\n");
+    uart_send(buf, n);
+}
+
+/* Range-Doppler power map (after clutter removal), rows 0..MAP_ROWS-1, 1 byte (dB) per cell as hex. */
+#define MAP_ROWS 16
+static void send_map(void)
+{
+    static char buf[64 + MAP_ROWS * NC * 2 + 4];
+    static const char hx[] = "0123456789ABCDEF";
+    int n = snprintf(buf, 64, "$M,%lu,%d,%d,%ld,%ld,", (unsigned long)frame_count, MAP_ROWS, NC,
+                     (long)(last_nf_db * 10.0f), (long)(last_thr_db * 10.0f));
+    for (int r = 0; r < MAP_ROWS && r < NR; r++) {
+        for (int d = 0; d < NC; d++) {
+            float db = 10.0f * log10f(pmap[r][d] + 1e-12f);
+            int v = (int)(db + 0.5f);
+            if (v < 0) v = 0;
+            if (v > 255) v = 255;
+            buf[n++] = hx[v >> 4];
+            buf[n++] = hx[v & 15];
+        }
+    }
+    buf[n++] = '\r'; buf[n++] = '\n';
+    uart_send(buf, n);
+}
+
+static void send_raw(void)
+{
+    static char buf[1700];
+    int n = snprintf(buf, sizeof(buf), "$R");
+    for (int i = 0; i < NS && n < (int)sizeof(buf) - 30; i++) {
+        uint32_t wi = raw_snap[2*i], wq = raw_snap[2*i+1];
+        n += snprintf(buf + n, sizeof(buf) - n, ",%u,%u,%u,%u",
+                      (unsigned)(wi & 0xFFFF), (unsigned)(wq & 0xFFFF),
+                      (unsigned)(wi >> 16), (unsigned)(wq >> 16));
+    }
+    n += snprintf(buf + n, sizeof(buf) - n, "\r\n");
+    uart_send(buf, n);
+}
+
+/* Process one finished cube and send whatever the current mode asks for. */
+static void radar_handle_frame(uint8_t p)
+{
+    uint32_t fc = frame_count;
+    if (mode == 's' || (mode == 'd' && (fc & 1) == 0)) send_spectrum(p);   /* before Doppler FFT */
+
+    radar_det_t det;
+    radar_process_frame(p, &det);
+
+    if (det.valid) {
+        if (!trk_valid) { xs = det.x_m; ys = det.y_m; trk_valid = 1; }
+        else { xs += RADAR_SMOOTH_ALPHA * (det.x_m - xs); ys += RADAR_SMOOTH_ALPHA * (det.y_m - ys); }
+        trk_miss = 0;
+    } else if (trk_valid && ++trk_miss > RADAR_TRACK_TIMEOUT) {
+        trk_valid = 0;
+    }
+
+    if (mode == 't' || mode == 'd') send_track(&det);
+    if (mode == 'd' && (fc & 7) == 0) send_map();
+}
+
+/* ================================================================ */
+/*                         STM32 integration                        */
+/* ================================================================ */
+#ifndef RADAR_HOST_TEST
 
 void radar_start(void)
 {
@@ -325,60 +488,19 @@ void radar_start(void)
     HAL_IWDG_Refresh(&hiwdg);
 }
 
-static void send_track(const radar_det_t *det)
-{
-    char buf[200];
-    int n = snprintf(buf, sizeof(buf),
-        "$F,%lu,%lu,%u,%ld,%ld,%ld,%ld,%ld,%ld,%u,%ld,%ld,%ld,%lu\r\n",
-        (unsigned long)HAL_GetTick(), (unsigned long)frame_count, (unsigned)det->ndet,
-        (long)(det->range_m * 1000.0f), (long)(det->az_rad * 18000.0f / PI_F),
-        (long)(det->vel_mps * 1000.0f), (long)(det->snr_db * 10.0f),
-        (long)(det->x_m * 1000.0f), (long)(det->y_m * 1000.0f),
-        (unsigned)trk_valid, (long)(xs * 1000.0f), (long)(ys * 1000.0f),
-        (long)(det->dphi_rad * 1000.0f), (unsigned long)overruns);
-    uart_send(buf, n);
-}
-
-/* Rx1 range spectrum (dB x10), averaged over the frame's chirps, before clutter removal. */
-static void send_spectrum(uint8_t p)
-{
-    char buf[400];
-    int n = snprintf(buf, sizeof(buf), "$S,%lu", (unsigned long)frame_count);
-    for (int r = 0; r < NR && n < (int)sizeof(buf) - 12; r++) {
-        float acc = 0;
-        for (int c = 0; c < NC; c++) {
-            float a = cube[p][0][c][r][0], b = cube[p][0][c][r][1];
-            acc += sqrtf(a*a + b*b);
-        }
-        n += snprintf(buf + n, sizeof(buf) - n, ",%ld", (long)(200.0f * log10f(acc / NC + 1e-3f)));
-    }
-    n += snprintf(buf + n, sizeof(buf) - n, "\r\n");
-    uart_send(buf, n);
-}
-
-static void send_raw(void)
-{
-    static char buf[1700];
-    int n = snprintf(buf, sizeof(buf), "$R");
-    for (int i = 0; i < NS && n < (int)sizeof(buf) - 30; i++) {
-        uint32_t wi = raw_snap[2*i], wq = raw_snap[2*i+1];
-        n += snprintf(buf + n, sizeof(buf) - n, ",%u,%u,%u,%u",
-                      (unsigned)(wi & 0xFFFF), (unsigned)(wq & 0xFFFF),
-                      (unsigned)(wi >> 16), (unsigned)(wq >> 16));
-    }
-    n += snprintf(buf + n, sizeof(buf) - n, "\r\n");
-    uart_send(buf, n);
-}
-
 void radar_loop(void)
 {
     static uint32_t last_raw = 0;
 
+    uart_kick();                             /* restart the TX queue if a start was refused */
     if (rx_rearm) {                          /* re-arm UART receive if the ISR couldn't */
         if (HAL_UART_Receive_IT(&huart2, &rx_byte, 1) == HAL_OK) rx_rearm = 0;
     }
     if (help_req) { help_req = 0; send_help(); }
-    if (mode == 'r' && HAL_GetTick() - last_raw >= 1000) { last_raw = HAL_GetTick(); raw_req = 1; }
+    uint32_t raw_period = (mode == 'd') ? 2000u : 1000u;
+    if ((mode == 'r' || mode == 'd') && HAL_GetTick() - last_raw >= raw_period) {
+        last_raw = HAL_GetTick(); raw_req = 1;
+    }
     if (raw_ready) { raw_ready = 0; send_raw(); }
 
     if (!frame_ready) {
@@ -386,22 +508,8 @@ void radar_loop(void)
         return;
     }
 
-    uint8_t p = proc_idx;
-    if (mode == 's') send_spectrum(p);       /* uses the cube before Doppler processing */
-
-    radar_det_t det;
-    radar_process_frame(p, &det);
-    frame_ready = 0;                         /* cube p may now be refilled */
-
-    if (det.valid) {
-        if (!trk_valid) { xs = det.x_m; ys = det.y_m; trk_valid = 1; }
-        else { xs += RADAR_SMOOTH_ALPHA * (det.x_m - xs); ys += RADAR_SMOOTH_ALPHA * (det.y_m - ys); }
-        trk_miss = 0;
-    } else if (trk_valid && ++trk_miss > RADAR_TRACK_TIMEOUT) {
-        trk_valid = 0;
-    }
-
-    if (mode == 't') send_track(&det);
+    radar_handle_frame(proc_idx);
+    frame_ready = 0;                         /* cube may now be refilled */
 
     if ((frame_count & 7) == 0) BSP_LED_Toggle(LED2);   /* heartbeat ~2 Hz */
     HAL_IWDG_Refresh(&hiwdg);                /* once per completed frame */
@@ -422,7 +530,7 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *h)
 {
     if (h->Instance != USART2) return;
     switch (rx_byte) {
-        case 't': case 's': case 'r': mode = (char)rx_byte; break;
+        case 't': case 's': case 'r': case 'd': mode = (char)rx_byte; break;
         case '?': help_req = 1; break;
         default: break;
     }
