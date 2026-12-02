@@ -28,6 +28,10 @@
  * half of the range FFT). Check with spectrum mode ('s'). */
 #define RADAR_BEAT_NEGATIVE    0
 
+/* Set to -1.0f if walking TOWARD the radar shows positive speed.
+ * Bench 2026-11-30: approaching read +1.0 m/s, so this is -1. */
+#define RADAR_VEL_SIGN        -1.0f
+
 /* Set to -1.0f if left and right come out swapped. */
 #define RADAR_ANGLE_SIGN       1.0f
 
@@ -59,8 +63,16 @@
 /* Position smoothing, 0..1. Lower = smoother but slower to follow. */
 #define RADAR_SMOOTH_ALPHA     0.35f
 
+/* Consecutive frames with a detection needed before a track starts
+ * (filters one-off false alarms). 3 frames = ~0.2 s. */
+#define RADAR_TRACK_CONFIRM    3
+
 /* Frames without a detection before the smoothed track is dropped (~64 ms each). */
 #define RADAR_TRACK_TIMEOUT    16
+
+/* Samples ignored at the start of each chirp. The ramp jumps from 2.7 V back to
+ * 0.2 V between chirps and the IF ringing from that jump lasts ~8 samples. */
+#define RADAR_SKIP_SAMPLES     8
 
 /* DAC ramp limits in counts (0..4095 = 0..3.3 V): 248 = 0.2 V, 3351 = 2.7 V. */
 #define RADAR_RAMP_LO          248

@@ -44,7 +44,7 @@ extern UART_HandleTypeDef huart2;
 extern IWDG_HandleTypeDef hiwdg;
 #endif
 
-#define FW_VERSION "1.1"
+#define FW_VERSION "1.2"
 #define PI_F 3.14159265f
 
 #define NS RADAR_NS
@@ -58,7 +58,8 @@ static uint32_t adc_buf[2 * NS * 2];
 /* double-buffered radar cube: [buffer][rx][chirp][range bin][re,im] = 64 KB */
 static float cube[2][2][NC][NR][2];
 static float pmap[NR][NC];          /* power map after Doppler FFT */
-static float win[NS];
+static float win[NS];               /* Hann, used for the Doppler FFT       */
+static float winr[NS];              /* range window: zero over the settling samples */
 static float tw_re[NS / 2], tw_im[NS / 2];
 static uint8_t brev[NS];
 
@@ -87,6 +88,10 @@ void radar_dsp_init(void)
 {
     for (int n = 0; n < NS; n++)
         win[n] = 0.5f - 0.5f * cosf(2.0f * PI_F * (float)n / (float)(NS - 1));
+    for (int n = 0; n < NS; n++) {          /* skip the ramp-reset transient at the start of each chirp */
+        int m = n - RADAR_SKIP_SAMPLES, len = NS - RADAR_SKIP_SAMPLES;
+        winr[n] = (m < 0) ? 0.0f : 0.5f - 0.5f * cosf(2.0f * PI_F * (float)m / (float)(len - 1));
+    }
     for (int k = 0; k < NS / 2; k++) {
         tw_re[k] = cosf(2.0f * PI_F * (float)k / (float)NS);
         tw_im[k] = -sinf(2.0f * PI_F * (float)k / (float)NS);
@@ -137,14 +142,17 @@ void radar_process_chirp(const uint32_t *words)
         uint32_t wi = words[2*n], wq = words[2*n+1];
         b1[2*n]   = (float)(wi & 0xFFFF); b2[2*n]   = (float)(wi >> 16);
         b1[2*n+1] = (float)(wq & 0xFFFF); b2[2*n+1] = (float)(wq >> 16);
-        sI1 += b1[2*n]; sQ1 += b1[2*n+1]; sI2 += b2[2*n]; sQ2 += b2[2*n+1];
+        if (n >= RADAR_SKIP_SAMPLES) { sI1 += b1[2*n]; sQ1 += b1[2*n+1]; sI2 += b2[2*n]; sQ2 += b2[2*n+1]; }
     }
-    sI1 /= NS; sQ1 /= NS; sI2 /= NS; sQ2 /= NS;
+    {
+        const float inv = 1.0f / (float)(NS - RADAR_SKIP_SAMPLES);
+        sI1 *= inv; sQ1 *= inv; sI2 *= inv; sQ2 *= inv;
+    }
     for (int n = 0; n < NS; n++) {          /* remove DC (1.65 V bias), window */
-        b1[2*n]   = (b1[2*n]   - sI1) * win[n];
-        b1[2*n+1] = (b1[2*n+1] - sQ1) * win[n];
-        b2[2*n]   = (b2[2*n]   - sI2) * win[n];
-        b2[2*n+1] = (b2[2*n+1] - sQ2) * win[n];
+        b1[2*n]   = (b1[2*n]   - sI1) * winr[n];
+        b1[2*n+1] = (b1[2*n+1] - sQ1) * winr[n];
+        b2[2*n]   = (b2[2*n]   - sI2) * winr[n];
+        b2[2*n+1] = (b2[2*n+1] - sQ2) * winr[n];
     }
     fft64(b1);
     fft64(b2);
@@ -278,7 +286,7 @@ void radar_process_frame(uint8_t p, radar_det_t *out)
         if (delta < -0.5f) delta = -0.5f;
     }
     out->range_m = ((float)br + delta) * RADAR_RANGE_RES_M;
-    out->vel_mps = (float)dsigned(bd) * RADAR_LAMBDA_M / (2.0f * NC * RADAR_TC_S);
+    out->vel_mps = RADAR_VEL_SIGN * (float)dsigned(bd) * RADAR_LAMBDA_M / (2.0f * NC * RADAR_TC_S);
 
     /* angle from Rx1/Rx2 phase difference: arg(X1 * conj(X2)) */
     float a = cube[p][0][bd][br][0], b = cube[p][0][bd][br][1];
@@ -358,10 +366,10 @@ static void send_help(void)
     char buf[320];
     int n = snprintf(buf, sizeof(buf),
         "$H,fw=%s,range_res_mm=%ld,beat_neg=%d,mti=%d,thresh_db=%ld,min_bin=%d,max_bin=%d,"
-        "min_dop=%d,notch=%d,phase_cal_mrad=%ld,angle_sign=%d,nc=%d,tc_us=%ld,lambda_um=%ld,"
+        "min_dop=%d,notch=%d,skip=%d,confirm=%d,phase_cal_mrad=%ld,angle_sign=%d,nc=%d,tc_us=%ld,lambda_um=%ld,"
         "modes=t/s/r/d\r\n",
         FW_VERSION, (long)(RADAR_RANGE_RES_M * 1000.0f), RADAR_BEAT_NEGATIVE, RADAR_USE_MTI,
-        (long)RADAR_THRESH_DB, RADAR_MIN_BIN, RADAR_MAX_BIN, RADAR_MIN_DOPPLER, RADAR_NOTCH_DBIN,
+        (long)RADAR_THRESH_DB, RADAR_MIN_BIN, RADAR_MAX_BIN, RADAR_MIN_DOPPLER, RADAR_NOTCH_DBIN, RADAR_SKIP_SAMPLES, RADAR_TRACK_CONFIRM,
         (long)(RADAR_PHASE_CAL_RAD * 1000.0f), (RADAR_ANGLE_SIGN < 0 ? -1 : 1), NC,
         (long)(RADAR_TC_S * 1e6f), (long)(RADAR_LAMBDA_M * 1e6f));
     uart_send(buf, n);
@@ -443,12 +451,18 @@ static void radar_handle_frame(uint8_t p)
     radar_det_t det;
     radar_process_frame(p, &det);
 
+    static uint8_t trk_hits = 0;
     if (det.valid) {
-        if (!trk_valid) { xs = det.x_m; ys = det.y_m; trk_valid = 1; }
-        else { xs += RADAR_SMOOTH_ALPHA * (det.x_m - xs); ys += RADAR_SMOOTH_ALPHA * (det.y_m - ys); }
+        if (trk_hits < 255) trk_hits++;
+        if (trk_valid) {
+            xs += RADAR_SMOOTH_ALPHA * (det.x_m - xs); ys += RADAR_SMOOTH_ALPHA * (det.y_m - ys);
+        } else if (trk_hits >= RADAR_TRACK_CONFIRM) {   /* start a track only after N frames in a row */
+            xs = det.x_m; ys = det.y_m; trk_valid = 1;
+        }
         trk_miss = 0;
-    } else if (trk_valid && ++trk_miss > RADAR_TRACK_TIMEOUT) {
-        trk_valid = 0;
+    } else {
+        trk_hits = 0;
+        if (trk_valid && ++trk_miss > RADAR_TRACK_TIMEOUT) trk_valid = 0;
     }
 
     if (mode == 't' || mode == 'd') send_track(&det);
